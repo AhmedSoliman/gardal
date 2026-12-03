@@ -171,6 +171,9 @@ fn numbers(limit: Option<Limit>) -> impl Stream<Item = u32> {
 }
 ```
 
+To see how much a stream is throttled, set an observer with `observe`: it is told how long each
+held-back item waits, not counting time the stream then sits unpolled.
+
 Throttled streams sleep on Tokio timers, so they must be polled inside a Tokio runtime. Tokio
 timers have millisecond granularity; the `tokio-hrtime` feature switches to the operating
 system's high-resolution timers through [tokio-hrtime] for sub-millisecond delays (those timers

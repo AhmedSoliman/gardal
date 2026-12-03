@@ -5,6 +5,16 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- `ThrottleObserver`, set on a throttled stream with `ThrottledStream::observe` or
+  `WeightedStream::observe`. It is called each time an item has to wait for its tokens, with how
+  long the bucket holds the item back; time the stream then sits unpolled isn't included.
+  Closures that take a `Duration` are observers. `ThrottledStream` and `WeightedStream` have a
+  new type parameter for the observer, which defaults to `()` (no observer).
+
 ## [0.1.0] - 2026-11-10
 
 First stable release. Changes since `0.0.1-alpha.9`:
@@ -75,4 +85,5 @@ First stable release. Changes since `0.0.1-alpha.9`:
 - gardal no longer enables quanta's `mock` feature, which removes a thread-local clock-override
   lookup from every `QuantaClock` read.
 
+[Unreleased]: https://github.com/AhmedSoliman/gardal/compare/v0.1.0...HEAD
 [0.1.0]: https://github.com/AhmedSoliman/gardal/releases/tag/v0.1.0
