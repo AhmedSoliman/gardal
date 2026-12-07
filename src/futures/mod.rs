@@ -43,11 +43,42 @@
 //!   (`#[tokio::test(start_paused = true)]`), the delays finish instantly and tests are
 //!   deterministic. This doesn't apply with the `tokio-hrtime` feature, whose timers don't
 //!   follow Tokio's paused time.
+//! - **Observing throttling.** `observe` on a throttled stream sets a [`ThrottleObserver`],
+//!   which is told how long each held-back item waits, for example to count throttling in
+//!   metrics:
+//!
+//! ```rust
+//! use futures::{StreamExt as _, stream};
+//! use gardal::futures::StreamExt;
+//! use gardal::{Limit, SharedTokenBucket, TokioClock};
+//! use std::num::NonZeroU32;
+//! use std::time::Duration;
+//!
+//! # #[tokio::main(flavor = "current_thread", start_paused = true)]
+//! # async fn main() {
+//! let bucket = SharedTokenBucket::new(Limit::per_second(NonZeroU32::new(10).unwrap()), TokioClock);
+//!
+//! let mut throttled = 0;
+//! let mut waited = Duration::ZERO;
+//! {
+//!     let mut numbers = std::pin::pin!(stream::iter(0..15).throttle(bucket).observe(
+//!         |wait: Duration| {
+//!             throttled += 1;
+//!             waited += wait;
+//!         }
+//!     ));
+//!     while numbers.next().await.is_some() {}
+//! }
+//! // The first 10 numbers took the bucket's tokens; the other 5 each waited for one.
+//! assert_eq!(throttled, 5);
+//! println!("{throttled} numbers waited {waited:?} in total");
+//! # }
+//! ```
 
 mod stream;
 mod timer;
 
-pub use stream::{ThrottledStream, WeightedStream};
+pub use stream::{ThrottleObserver, ThrottledStream, WeightedStream};
 
 use futures::Stream;
 use std::num::NonZeroU32;

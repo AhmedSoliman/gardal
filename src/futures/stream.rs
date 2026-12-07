@@ -14,19 +14,44 @@ use crate::{bucket::TokenBucket, clock::Clock};
 #[cfg(not(feature = "tokio-hrtime"))]
 use tokio::time::Instant;
 
+/// Watches a throttled stream: [`on_wait`](Self::on_wait) is called each time an item has to
+/// wait for its tokens. Set one with [`ThrottledStream::observe`] or [`WeightedStream::observe`].
+///
+/// Any closure that takes a [`Duration`] is an observer. `()`, the default, does nothing.
+pub trait ThrottleObserver {
+    /// Called when an item takes its tokens and has to wait for them, with how long the bucket
+    /// holds it back.
+    ///
+    /// The wait is known when the tokens are taken, so this is called before the item waits. It
+    /// doesn't include time the item then spends waiting for the stream to be polled again.
+    fn on_wait(&mut self, wait: Duration);
+}
+
+impl ThrottleObserver for () {
+    #[inline]
+    fn on_wait(&mut self, _wait: Duration) {}
+}
+
+impl<F: FnMut(Duration)> ThrottleObserver for F {
+    #[inline]
+    fn on_wait(&mut self, wait: Duration) {
+        self(wait)
+    }
+}
+
 pin_project! {
     /// A stream that takes one token per item. Created by
     /// [`StreamExt::throttle`](super::StreamExt::throttle).
     ///
     /// See the [module documentation](super) for how throttling works.
-    pub struct ThrottledStream<S, ST, C>
+    pub struct ThrottledStream<S, ST, C, O = ()>
     where
         S: Stream,
         ST: TimeStorage,
         C: Clock,
     {
         #[pin]
-        weighted_stream: WeightedStream<S, ST, C, fn(&S::Item) -> NonZeroU32>,
+        weighted_stream: WeightedStream<S, ST, C, fn(&S::Item) -> NonZeroU32, O>,
     }
 }
 
@@ -43,6 +68,21 @@ where
         let unit_weight_fn: fn(&S::Item) -> NonZeroU32 = |_| NonZeroU32::MIN;
         Self {
             weighted_stream: WeightedStream::new(stream, bucket, unit_weight_fn),
+        }
+    }
+}
+
+impl<S, ST, C, O> ThrottledStream<S, ST, C, O>
+where
+    S: Stream,
+    ST: TimeStorage,
+    C: Clock,
+{
+    /// Calls `observer` each time an item has to wait for its tokens, replacing any observer set
+    /// before. See [`ThrottleObserver`].
+    pub fn observe<O2: ThrottleObserver>(self, observer: O2) -> ThrottledStream<S, ST, C, O2> {
+        ThrottledStream {
+            weighted_stream: self.weighted_stream.observe(observer),
         }
     }
 
@@ -93,11 +133,12 @@ where
     }
 }
 
-impl<S, ST, C> Stream for ThrottledStream<S, ST, C>
+impl<S, ST, C, O> Stream for ThrottledStream<S, ST, C, O>
 where
     S: Stream,
     ST: TimeStorage,
     C: Clock,
+    O: ThrottleObserver,
 {
     type Item = S::Item;
 
@@ -113,7 +154,7 @@ pin_project! {
     /// Tokens are taken when an item comes out of the inner stream, borrowing if the bucket is
     /// short; the item is then held back until the debt is paid. An item heavier than the bucket's
     /// burst is charged the burst. See the [module documentation](super) for more.
-    pub struct WeightedStream<S, ST, C, F>
+    pub struct WeightedStream<S, ST, C, F, O = ()>
     where
         S: Stream,
         ST: TimeStorage,
@@ -124,6 +165,7 @@ pin_project! {
         stream: S,
         bucket: Option<TokenBucket<ST, C>>,
         weight_fn: F,
+        observer: O,
         #[pin]
         delay: Option<Sleep>,
         pending_item: Option<S::Item>,
@@ -149,8 +191,31 @@ where
             stream,
             bucket: bucket.into(),
             weight_fn,
+            observer: (),
             delay: None,
             pending_item: None,
+            _marker: PhantomPinned,
+        }
+    }
+}
+
+impl<S, ST, C, F, O> WeightedStream<S, ST, C, F, O>
+where
+    S: Stream,
+    ST: TimeStorage,
+    C: Clock,
+    F: Fn(&S::Item) -> NonZeroU32,
+{
+    /// Calls `observer` each time an item has to wait for its tokens, replacing any observer set
+    /// before. See [`ThrottleObserver`].
+    pub fn observe<O2: ThrottleObserver>(self, observer: O2) -> WeightedStream<S, ST, C, F, O2> {
+        WeightedStream {
+            stream: self.stream,
+            bucket: self.bucket,
+            weight_fn: self.weight_fn,
+            observer,
+            delay: self.delay,
+            pending_item: self.pending_item,
             _marker: PhantomPinned,
         }
     }
@@ -213,12 +278,13 @@ where
     }
 }
 
-impl<S, ST, C, F> Stream for WeightedStream<S, ST, C, F>
+impl<S, ST, C, F, O> Stream for WeightedStream<S, ST, C, F, O>
 where
     S: Stream,
     ST: TimeStorage,
     C: Clock,
     F: Fn(&S::Item) -> NonZeroU32,
+    O: ThrottleObserver,
 {
     type Item = S::Item;
 
@@ -254,6 +320,7 @@ where
                         // Store the item and set up delay
                         *this.pending_item = Some(item);
                         let duration = Duration::from_secs_f64(nap_time);
+                        this.observer.on_wait(duration);
                         #[cfg(feature = "tokio-hrtime")]
                         {
                             this.delay.set(Some(sleep(duration)));
@@ -473,6 +540,35 @@ mod tests {
         // item 1 adds another 0.2s.
         assert!(elapsed >= Duration::from_millis(1200), "{elapsed:?}");
         assert!(elapsed < Duration::from_millis(1300), "{elapsed:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_observer_sees_the_borrowed_wait() {
+        use futures::FutureExt;
+
+        // Starts full: the burst of 3 passes, then the 4th item borrows a token and waits 1s.
+        let limit = Limit::per_second_and_burst(nonzero!(1u32), nonzero!(3u32));
+        let bucket = TokenBucket::<LocalStorage, _>::new(limit, TokioClock);
+        let mut waits = vec![];
+        {
+            let mut items = std::pin::pin!(
+                ThrottledStream::new(stream::iter(1..=5), bucket)
+                    .observe(|wait: Duration| waits.push(wait))
+            );
+            for i in 1..=3 {
+                assert_eq!(items.next().now_or_never(), Some(Some(i)));
+            }
+            assert_eq!(items.next().now_or_never(), None);
+            // Nobody polls the stream for 10s, which isn't throttling.
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            // The bucket has refilled by now, so the 5th item doesn't wait.
+            assert_eq!(items.collect::<Vec<_>>().await, vec![4, 5]);
+        }
+        assert_eq!(waits.len(), 1, "{waits:?}");
+        assert!(
+            waits[0].abs_diff(Duration::from_secs(1)) < Duration::from_millis(1),
+            "{waits:?}"
+        );
     }
 
     #[tokio::test(start_paused = true)]
